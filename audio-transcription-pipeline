@@ -1,0 +1,158 @@
+
+#### `transcribe_pipeline.py`
+```python
+#!/usr/bin/env python3
+"""
+Audio Transcription Pipeline using Faster-Whisper with AWS S3 integration.
+Processes WAV files from S3, transcribes them, and uploads SRT files back.
+"""
+
+import os
+import time
+import boto3
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from faster_whisper import WhisperModel
+
+# Try to import Kaggle secrets if running on Kaggle
+try:
+    from kaggle_secrets import UserSecretsClient
+    user_secrets = UserSecretsClient()
+    os.environ["AWS_ACCESS_KEY_ID"] = user_secrets.get_secret("AWS_ACCESS_KEY_ID")
+    os.environ["AWS_SECRET_ACCESS_KEY"] = user_secrets.get_secret("AWS_SECRET_ACCESS_KEY")
+    os.environ["AWS_DEFAULT_REGION"] = user_secrets.get_secret("AWS_REGION")
+    os.environ["HF_TOKEN"] = user_secrets.get_secret("HF_TOKEN")
+    print("✅ AWS credentials loaded from Kaggle secrets.")
+except ImportError:
+    print("ℹ️ Not running on Kaggle. Using environment variables for AWS credentials.")
+
+# ---------- Configuration ----------
+BUCKET = "mynovels-iqranaeem-247601"
+
+PIPELINE_PAIRS = [
+    {"audio": "New_Novel/09/audio/", "srt": "New_Novel/09/srt/"},
+    {"audio": "New_Novel/10/audio/", "srt": "New_Novel/10/srt/"},
+    {"audio": "New_Novel/11/audio/", "srt": "New_Novel/11/srt/"},
+    {"audio": "New_Novel/12/audio/", "srt": "New_Novel/12/srt/"},
+    {"audio": "New_Novel/13/audio/", "srt": "New_Novel/13/srt/"},
+]
+
+LOCAL_DIR = "/kaggle/working/audio"
+SRT_DIR = "/kaggle/working/srt"
+os.makedirs(LOCAL_DIR, exist_ok=True)
+os.makedirs(SRT_DIR, exist_ok=True)
+
+# ---------- AWS S3 Client ----------
+s3 = boto3.client('s3')
+
+def format_ts(t):
+    """Convert timestamp to SRT format (HH:MM:SS,mmm)."""
+    h = int(t // 3600)
+    m = int((t % 3600) // 60)
+    s = int(t % 60)
+    ms = int((t - int(t)) * 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+def get_model():
+    """Lazy load the Whisper model for multi-threading."""
+    if not hasattr(get_model, "model"):
+        # Adjust model size and threads based on your hardware
+        get_model.model = WhisperModel(
+            "small", 
+            device="cpu", 
+            compute_type="int8", 
+            cpu_threads=2
+        )
+    return get_model.model
+
+def transcribe_audio(audio_path, srt_path):
+    """Transcribe a single audio file and save as SRT."""
+    model = get_model()
+    segments, _ = model.transcribe(
+        audio_path, 
+        beam_size=1, 
+        vad_filter=True
+    )
+    
+    with open(srt_path, "w", encoding="utf-8") as f:
+        for i, seg in enumerate(segments, 1):
+            f.write(f"{i}\n")
+            f.write(f"{format_ts(seg.start)} --> {format_ts(seg.end)}\n")
+            f.write(f"{seg.text.strip()}\n\n")
+
+def process_file(audio_key, srt_key, local_audio_path, local_srt_path):
+    """
+    Download, transcribe, and upload a single file.
+    Returns status message.
+    """
+    # Skip if SRT already exists in S3
+    try:
+        s3.head_object(Bucket=BUCKET, Key=srt_key)
+        return f"⏭️ Skipped {audio_key} (SRT already exists)"
+    except:
+        pass
+    
+    print(f"📥 Downloading {audio_key} ...")
+    s3.download_file(BUCKET, audio_key, local_audio_path)
+    
+    t0 = time.time()
+    print(f"🎙️ Transcribing {os.path.basename(audio_key)} ...")
+    transcribe_audio(local_audio_path, local_srt_path)
+    print(f"✅ Finished in {time.time()-t0:.1f}s")
+    
+    print(f"📤 Uploading {srt_key}")
+    s3.upload_file(local_srt_path, BUCKET, srt_key)
+    
+    # Clean up local files
+    os.remove(local_audio_path)
+    os.remove(local_srt_path)
+    
+    return f"✅ Completed: {audio_key}"
+
+def main():
+    """Main execution pipeline."""
+    print("🔍 Scanning S3 for audio files...")
+    
+    # Collect all pending jobs
+    jobs = []
+    for pair in PIPELINE_PAIRS:
+        audio_prefix = pair["audio"]
+        srt_prefix = pair["srt"]
+        
+        resp = s3.list_objects_v2(Bucket=BUCKET, Prefix=audio_prefix)
+        for obj in resp.get("Contents", []):
+            key = obj["Key"]
+            if not key.endswith(".wav"):
+                continue
+            
+            fname = os.path.basename(key)
+            srt_name = os.path.splitext(fname)[0] + ".srt"
+            srt_key = srt_prefix + srt_name
+            
+            local_audio = os.path.join(LOCAL_DIR, fname)
+            local_srt = os.path.join(SRT_DIR, srt_name)
+            
+            jobs.append((key, srt_key, local_audio, local_srt))
+    
+    print(f"📊 Found {len(jobs)} audio files to process.")
+    
+    if not jobs:
+        print("ℹ️ No new audio files. Exiting.")
+        return
+    
+    # Process files in parallel
+    MAX_WORKERS = 3  # Adjust based on available RAM
+    print(f"🚀 Starting parallel processing with {MAX_WORKERS} workers...")
+    
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        futures = [executor.submit(process_file, *job) for job in jobs]
+        for future in as_completed(futures):
+            try:
+                result = future.result()
+                print(result)
+            except Exception as e:
+                print(f"❌ Error: {e}")
+    
+    print("🎉 All jobs completed successfully!")
+
+if __name__ == "__main__":
+    main()
